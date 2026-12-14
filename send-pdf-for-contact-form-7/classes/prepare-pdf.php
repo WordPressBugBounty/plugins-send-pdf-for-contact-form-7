@@ -405,8 +405,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
         $file_location = cf7_sendpdf::wpcf7pdf_attachments($name_tags);
 
         if( isset($file_location) && exif_imagetype($file_location) !=false ) {
-            // remplace le tag d'une image
-            $content = str_replace($name_tags, $valueTag, $content);
+            // remplace le tag d'une image (nom de fichier fourni par le visiteur : échappé)
+            $content = str_replace($name_tags, esc_html($valueTag), $content);
             // URL de l'image envoyée
             $chemin_initial[$name_tags1] = $createDirectory.'/'.sanitize_text_field($referenceOfPdf).'-'.wpcf7_mail_replace_tags($name_tags);
             // On copie l'image dans le dossier
@@ -416,8 +416,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
             // retourne l'URL complete du tag 
             $chemin_final[$name_tags1] = str_replace($upload_dir['basedir'], $upload_dir['baseurl'], $chemin_initial[$name_tags1]);
         } else if( isset($valueTag) && $valueTag!='') {
-            // remplace le tag d'une image
-            $content = str_replace($name_tags, $valueTag, $content);
+            // remplace le tag d'une image (nom de fichier fourni par le visiteur : échappé)
+            $content = str_replace($name_tags, esc_html($valueTag), $content);
             // URL du fichier envoyé
             $uploadingImg[$name_tags1] = $createDirectory.'/'.sanitize_text_field($referenceOfPdf).'-'.wpcf7_mail_replace_tags($name_tags);
             $chemin_final[$name_tags1] = str_replace($upload_dir['basedir'], $upload_dir['baseurl'], $uploadingImg[$name_tags1]);
@@ -429,9 +429,24 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
             }
             $chemin_final[$name_tags1] = str_replace($upload_dir['basedir'], $upload_dir['baseurl'], $createDirectory . '/onepixel.png');
         }
-        $content = str_replace('[url-'.$name_tags1.']', $chemin_final[$name_tags1], $content);
+        $content = str_replace('[url-'.$name_tags1.']', esc_url($chemin_final[$name_tags1]), $content);
         return $content;
 
+    }
+
+    /**
+     * Texte libre ("free_text") saisi pour une case à cocher / un bouton radio Contact Form 7.
+     * Lu via l'API de CF7 (wpcf7_superglobal_post) puis nettoyé.
+     *
+     * @param string $name Nom du champ CF7.
+     * @return string
+     */
+    private static function wpcf7pdf_free_text( $name ) {
+        if ( ! function_exists( 'wpcf7_superglobal_post' ) ) {
+            return '';
+        }
+        $value = wpcf7_superglobal_post( '_wpcf7_free_text_' . $name, '' );
+        return is_string( $value ) ? sanitize_text_field( $value ) : '';
     }
 
     public static function tags_parser($id, $nameOfPdf, $referenceOfPdf, $contentPdf, $mailcontent = 0, $preview = 0) {
@@ -480,8 +495,14 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                     $contentPdf = str_replace('['.$outdate[1][$i].']', $formatDate->format($dateFormat[1]), $contentPdf);
                 } else {                
                     $dateValue = wpcf7_mail_replace_tags(esc_html('['.trim($dateFormat[0]).']'));
-                    $formatDate = new DateTime($dateValue);
-                    $contentPdf = str_replace('['.$outdate[1][$i].']', $formatDate->format($dateFormat[1]), $contentPdf);
+                    try {
+                        $formatDate = new DateTime($dateValue);
+                        $formattedDate = $formatDate->format($dateFormat[1]);
+                    } catch ( \Exception $e ) {
+                        // Date invalide saisie par le visiteur : on affiche la valeur brute (échappée) au lieu de faire échouer la génération
+                        $formattedDate = $dateValue;
+                    }
+                    $contentPdf = str_replace('['.$outdate[1][$i].']', esc_html($formattedDate), $contentPdf);
                 }
             }
             
@@ -522,22 +543,22 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
         if ( isset($preview) && ($preview == 1 || $preview == 2) ) {
             // Remplace le tag ID
             $contentPdf = str_replace('[ID]', '000'.gmdate('md'), $contentPdf);
-            if (isset($meta_values['data_input']) && $meta_values['data_input']== 'true') {
+            if (isset($meta_values['data_textarea']) && $meta_values['data_textarea']== 'true') {
                 $contentPdf = str_replace('[your-name]', '<input type="text" class="wpcf7-text" size="80" name="your-name" value="Doe" />', $contentPdf);
             } else {
                 $contentPdf = str_replace('[your-name]', 'Doe', $contentPdf);
             }
-            if (isset($meta_values['data_input']) && $meta_values['data_input']== 'true') {
+            if (isset($meta_values['data_textarea']) && $meta_values['data_textarea']== 'true') {
                 $contentPdf = str_replace('[your-firstname]', '<input type="text" class="wpcf7-text" size="80" name="your-firstname" value="John" />', $contentPdf);
             } else {
                 $contentPdf = str_replace('[your-firstname]', 'John', $contentPdf);
             }
-            if (isset($meta_values['data_input']) && $meta_values['data_input']== 'true') {
+            if (isset($meta_values['data_textarea']) && $meta_values['data_textarea']== 'true') {
                 $contentPdf = str_replace('[your-email]', '<input type="text" class="wpcf7-text" size="80" name="your-email" value="johndoe@nowhere.com" />', $contentPdf);
             } else {
                 $contentPdf = str_replace('[your-email]', 'John', $contentPdf);
             }
-            if (isset($meta_values['data_input']) && $meta_values['data_input']== 'true') {
+            if (isset($meta_values['data_textarea']) && $meta_values['data_textarea']== 'true') {
                 $contentPdf = str_replace('[your-subject]', '<input type="text" class="wpcf7-text" name="your-subject" size="80" value="'.__("This is a subject test!", 'send-pdf-for-contact-form-7').'" />', $contentPdf);
             } else {
                 $contentPdf = str_replace('[your-subject]', __("This is a subject test!", 'send-pdf-for-contact-form-7'), $contentPdf);
@@ -592,11 +613,11 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                 // Exemple : CEO | sales@example.com
                 // on remplace _raw_TAG par l'avant PIPE soit CEO
                 $rawValue = wpcf7_mail_replace_tags(esc_html('['.$name_raw.']'));                        
-                $contentPdf = str_replace(esc_html('['.$name_raw.']'), $rawValue, $contentPdf);
+                $contentPdf = str_replace(esc_html('['.$name_raw.']'), esc_html($rawValue), $contentPdf);
 
                 // on remplace TAG du raw par la valeur d'après PIPE soit sales@example.com                        
                 $raw1Value = wpcf7_mail_replace_tags(esc_html('['.$name1raw.']'));
-                $contentPdf = str_replace(esc_html('['.$name1raw.']'), $raw1Value, $contentPdf);
+                $contentPdf = str_replace(esc_html('['.$name1raw.']'), esc_html($raw1Value), $contentPdf);
             }
         }
 
@@ -634,7 +655,7 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                 if( (isset($meta_values['empty_input']) && $meta_values['empty_input']=='true') && $valueTag=='' ) {
                     $contentPdf = str_replace(esc_html($name_tags[0]), '', $contentPdf);
                 } else {
-                    if (isset($meta_values['data_input']) && $meta_values['data_input']== 'true') {                        
+                    if (isset($meta_values['data_textarea']) && $meta_values['data_textarea']== 'true') {
                         $contentPdf = str_replace(esc_html($name_tags[0]), '<input type="email" style="max-width:100%;" name="'.$name_tags[1].'" value="'.esc_html($valueTag).'" />', $contentPdf);                        
                     } else {
                         $contentPdf = str_replace(esc_html($name_tags[0]), esc_html($valueTag), $contentPdf);
@@ -657,8 +678,10 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                 if( (isset($meta_values['empty_input']) && $meta_values['empty_input']=='true') && $valueTag=='' ) {
                     $contentPdf = str_replace(esc_html($name_tags[0]), '', $contentPdf);
                 } else {
-                    if (isset($meta_values['data_input']) && $meta_values['data_input']== 'true') {                        
-                        $contentPdf = str_replace(esc_html($name_tags[0]), '<input type="color" name="'.$name_tags[1].'" value="'.esc_html($valueTag).'"> <span style="width:10px;height:10px;background-color:'.esc_html($valueTag).';">&nbsp;&nbsp;&nbsp;</span>', $contentPdf);                        
+                    if (isset($meta_values['data_textarea']) && $meta_values['data_textarea']== 'true') {
+                        // Valeur insérée dans un attribut style : on n'accepte qu'une couleur hexadécimale (évite l'injection CSS, ex. url(...))
+                        $colorValue = preg_match( '/^#?[0-9a-fA-F]{3,8}$/', trim( $valueTag ) ) ? trim( $valueTag ) : '';
+                        $contentPdf = str_replace(esc_html($name_tags[0]), '<input type="color" name="'.$name_tags[1].'" value="'.esc_attr($colorValue).'"> <span style="width:10px;height:10px;background-color:'.esc_attr($colorValue).';">&nbsp;&nbsp;&nbsp;</span>', $contentPdf);                        
                     } else {
                         $contentPdf = str_replace(esc_html($name_tags[0]), esc_html($valueTag), $contentPdf);
                     }
@@ -690,7 +713,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
              */
             } else if(isset($basetype) && $basetype==='textarea') {
 
-                $valueTag = wpcf7_mail_replace_tags(esc_html($name_tags[0]));
+                // Valeur saisie par le visiteur : échappée avant insertion dans le HTML du PDF (injection HTML / SSRF via mPDF)
+                $valueTag = esc_html( wpcf7_mail_replace_tags(esc_html($name_tags[0])) );
                 $emptyTextareaInput = 0;                
                 if( (isset($meta_values['empty_input']) && $meta_values['empty_input']=='true') && $valueTag=='' ) {
                     $emptyTextareaInput = 1;
@@ -702,7 +726,7 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                     $valueTag = str_replace("\r\n", "<br />", $valueTag);
                 } 
                 if( $emptyTextareaInput == 0 ) {
-                    if (isset($meta_values['data_input']) && $meta_values['data_input']== 'true') {                    
+                    if (isset($meta_values['data_textarea']) && $meta_values['data_textarea']== 'true') {
                         $contentPdf = str_replace(esc_html($name_tags[0]), '<textarea cols="40" rows="10" name="'.$name_tags[1].'">'.$valueTag.'</textarea>', $contentPdf);        
                     } else {                    
                         $contentPdf = str_replace(esc_html($name_tags[0]), $valueTag, $contentPdf);
@@ -720,7 +744,7 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                 if( (isset($meta_values['empty_input']) && $meta_values['empty_input']=='true') && ($valueTag=='' || $valueTag=='#') ) {
                     $contentPdf = str_replace(esc_html($name_tags[0]), '', $contentPdf);
                 } else {
-                    $contentPdf = str_replace(esc_html($name_tags[0]), $valueTag, $contentPdf);
+                    $contentPdf = str_replace(esc_html($name_tags[0]), esc_html($valueTag), $contentPdf);
                 }
 
             /**
@@ -733,7 +757,7 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                 if( (isset($meta_values['empty_input']) && $meta_values['empty_input']=='true') && $valueTag=='' ) {
                     $contentPdf = str_replace(esc_html($name_tags[0]), '', $contentPdf);
                 } else {
-                    if (isset($meta_values['data_input']) && $meta_values['data_input']== 'true') {                        
+                    if (isset($meta_values['data_textarea']) && $meta_values['data_textarea']== 'true') {
                         $contentPdf = str_replace(esc_html($name_tags[0]), '<input type="text" style="max-width:100%;" name="'.$name_tags[1].'" value="'.esc_html($valueTag).'">', $contentPdf);                        
                     } else {
                         $contentPdf = str_replace(esc_html($name_tags[0]), esc_html($valueTag), $contentPdf);
@@ -751,9 +775,9 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                 $textFreeText = '';
 
                 // Si un free_text est renseigné, on le remplace dans le PDF
-                if( in_array('free_text', $tagOptions) && ( isset($_POST['_wpcf7_free_text_'.$name_tags[1]]) && $_POST['_wpcf7_free_text_'.$name_tags[1]]!='') ) {
-                    //$contentPdf = str_replace('[free_text_'.esc_html($name_tags[1].']'), esc_html($_POST['_wpcf7_free_text_'.$name_tags[1]]), $contentPdf);
-                    $contentPdf = str_replace('['.esc_html($name_tags[1].']'), esc_html($_POST['_wpcf7_free_text_'.$name_tags[1]]), $contentPdf);
+                if( in_array('free_text', $tagOptions) && ( self::wpcf7pdf_free_text($name_tags[1])!='') ) {
+                    //$contentPdf = str_replace('[free_text_'.esc_html($name_tags[1].']'), esc_html(self::wpcf7pdf_free_text($name_tags[1])), $contentPdf);
+                    $contentPdf = str_replace('['.esc_html($name_tags[1].']'), esc_html(self::wpcf7pdf_free_text($name_tags[1])), $contentPdf);
                 }
                 
                 // si l'option empty_input est activé, on verifie si le tag est vide
@@ -761,7 +785,7 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
 
                     // Affiche la liste des valeurs retournées par le formulaire
                     // $valueTag est retourné avec les valeurs et entre virgule. On dissocie cela
-                    $tabValueTag = explode(',', $valueTag);
+                    $tabValueTag = array_map('trim', explode(',', $valueTag));
                     $n = 1;
                     foreach( $tabValueTag as $sendValueTag ) {                        
 
@@ -780,8 +804,7 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
 
                 } else {
 
-                    $valueTag = str_replace(' ', '', $valueTag);
-                    $tabValueTag = explode(',', $valueTag);
+                    $tabValueTag = array_map('trim', explode(',', $valueTag));
                     $nb = count($contact_tag[$found_key]['values']);
                     
                     // Si on affiche les input, checkbox et radio
@@ -793,8 +816,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                             
                             foreach( $tabValueTag as $idCheckbox=>$valCheckbox ) {
 
-                                if( ($nb-1) == $idCheckbox && (isset($_POST['_wpcf7_free_text_'.$name_tags[1]]) && $_POST['_wpcf7_free_text_'.$name_tags[1]]!='') ) {
-                                    $textFreeText = ' '.esc_html($_POST['_wpcf7_free_text_'.$name_tags[1]]);
+                                if( ($nb-1) == $idCheckbox && (self::wpcf7pdf_free_text($name_tags[1])!='') ) {
+                                    $textFreeText = ' '.esc_html(self::wpcf7pdf_free_text($name_tags[1]));
                                 }
 
                                 if( in_array('label_first', $tagOptions) ) {
@@ -816,8 +839,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                                 $caseChecked = 'checked="checked"';
                             }                          
                             
-                            if( ($nb-1) == $idCheckbox && (isset($_POST['_wpcf7_free_text_'.$name_tags[1]]) && $_POST['_wpcf7_free_text_'.$name_tags[1]]!='') ) {
-                                $textFreeText = ' '.esc_html($_POST['_wpcf7_free_text_'.$name_tags[1]]);
+                            if( ($nb-1) == $idCheckbox && (self::wpcf7pdf_free_text($name_tags[1])!='') ) {
+                                $textFreeText = ' '.esc_html(self::wpcf7pdf_free_text($name_tags[1]));
                                 $caseChecked = 'checked="checked"';
                             }
 
@@ -835,8 +858,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                         $i = 0;
                         foreach( $tabValueTag as $idCheckbox=>$valCheckbox ) {
 
-                            if( isset($_POST['_wpcf7_free_text_'.$name_tags[1]]) && $_POST['_wpcf7_free_text_'.$name_tags[1]]!='' ) {
-                                $textFreeText = ' '.esc_html($_POST['_wpcf7_free_text_'.$name_tags[1]]);
+                            if( self::wpcf7pdf_free_text($name_tags[1])!='' ) {
+                                $textFreeText = ' '.esc_html(self::wpcf7pdf_free_text($name_tags[1]));
                                 $inputCheckbox = ''.$tagSeparate.''.esc_html($valueTag).''.$tagSeparateAfter.'';
                             }
                             //if( sanitize_text_field($valueTag)===sanitize_text_field($valCheckbox) && (strcmp(sanitize_title($valueTag), sanitize_title($valCheckbox)) === 0 || strcmp(sanitize_title($valueTag), sanitize_title($idCheckbox)) === 1) ) {
@@ -849,6 +872,10 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                     }
                    
                         
+                }
+
+				if ($tagSeparateAfter !== '' && substr($inputCheckbox, -strlen($tagSeparateAfter)) === $tagSeparateAfter) {
+                    $inputCheckbox = substr($inputCheckbox, 0, -strlen($tagSeparateAfter));
                 }
 
                 // Affiche la liste des valeurs retournées par le formulaire
@@ -866,8 +893,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                 $textFreeText = '';
 
                 // Si un free_text est renseigné, on le remplace dans le PDF
-                if( in_array('free_text', $tagOptions) && ( isset($_POST['_wpcf7_free_text_'.$name_tags[1]]) && $_POST['_wpcf7_free_text_'.$name_tags[1]]!='') ) {
-                    $contentPdf = str_replace('[free_text_'.esc_html($name_tags[1].']'), esc_html($_POST['_wpcf7_free_text_'.$name_tags[1]]), $contentPdf);
+                if( in_array('free_text', $tagOptions) && ( self::wpcf7pdf_free_text($name_tags[1])!='') ) {
+                    $contentPdf = str_replace('[free_text_'.esc_html($name_tags[1].']'), esc_html(self::wpcf7pdf_free_text($name_tags[1])), $contentPdf);
                 }
                 
                 // si l'option empty_input est activé, on verifie si le tag est vide
@@ -910,8 +937,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                             if( in_array( $valRadio, $tabValueTag ) ) {
                                 $caseChecked = 'checked="checked"';
                             }
-                            if( ($nb-1) == $idRadio && (isset($_POST['_wpcf7_free_text_'.$name_tags[1]]) && $_POST['_wpcf7_free_text_'.$name_tags[1]]!='') ) {
-                                $textFreeText = ' '.esc_html($_POST['_wpcf7_free_text_'.$name_tags[1]]);
+                            if( ($nb-1) == $idRadio && (self::wpcf7pdf_free_text($name_tags[1])!='') ) {
+                                $textFreeText = ' '.esc_html(self::wpcf7pdf_free_text($name_tags[1]));
                                 $caseChecked = 'checked="checked"';
                             }
 
@@ -923,8 +950,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
 
                         } else {
 
-                            if( isset($_POST['_wpcf7_free_text_'.$name_tags[1]]) && $_POST['_wpcf7_free_text_'.$name_tags[1]]!='' ) {
-                                $textFreeText = ' '.esc_html($_POST['_wpcf7_free_text_'.$name_tags[1]]);
+                            if( self::wpcf7pdf_free_text($name_tags[1])!='' ) {
+                                $textFreeText = ' '.esc_html(self::wpcf7pdf_free_text($name_tags[1]));
                                 $inputRadio = ''.$tagSeparate.''.esc_html($valueRadioTag).''.$tagSeparateAfter.'';
                             }
                             if( sanitize_text_field($valueRadioTag)===sanitize_text_field($valRadio) && (strcmp(sanitize_title($valueRadioTag), sanitize_title($valRadio)) === 0 || strcmp(sanitize_title($valueRadioTag), sanitize_title($idRadio)) === 1) ) {
@@ -936,6 +963,10 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                         $i++;
 
                     }
+                }
+
+				if ($tagSeparateAfter !== '' && substr($inputRadio, -strlen($tagSeparateAfter)) === $tagSeparateAfter) {
+                    $inputRadio = substr($inputRadio, 0, -strlen($tagSeparateAfter));
                 }
 
                 $contentPdf = str_replace(esc_html($name_tags[0]), $inputRadio, $contentPdf);
@@ -957,18 +988,15 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
         return $contentPdf;
     }
 
-    private static function log_conditional_debug($message) {
-        if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-            error_log( '[CF7PDF conditional] ' . $message );
-        }
-    }
-
     private static function normalize_conditional_field_value($fieldValue) {
         if (is_array($fieldValue)) {
-            $fieldValue = implode(' ', $fieldValue);
+            $fieldValue = implode("\n", $fieldValue);
         }
         $fieldValue = (string) $fieldValue;
-        $stripped = trim(wp_strip_all_tags($fieldValue, true));
+        // On conserve les sauts de ligne (et <br>) : ils peuvent servir de séparateur
+        // entre les valeurs multiples d'une case à cocher.
+        $fieldValue = preg_replace('/<br\s*\/?>/i', "\n", $fieldValue);
+        $stripped = trim(wp_strip_all_tags($fieldValue, false));
         return $stripped;
     }
 
@@ -999,6 +1027,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
 
     private static function conditional_equal_match($fieldNorm, $condNorm) {
         $condNorm = self::conditional_normalize_compare_string($condNorm);
+        // Découpage AVANT de fusionner les espaces, sinon les sauts de ligne sont perdus
+        $chunks = preg_split('/\s*(?:[,;]|\R)\s*/u', trim((string) $fieldNorm)) ?: array();
         $fieldNorm = self::conditional_normalize_compare_string($fieldNorm);
         if ($condNorm === '') {
             return $fieldNorm === '';
@@ -1006,8 +1036,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
         if (self::conditional_string_ci_equal($fieldNorm, $condNorm)) {
             return true;
         }
-        foreach (preg_split('/\s*[,;]\s*/u', $fieldNorm) ?: array() as $chunk) {
-            $chunk = trim($chunk);
+        foreach ($chunks as $chunk) {
+            $chunk = self::conditional_normalize_compare_string($chunk);
             if ($chunk === '') {
                 continue;
             }
@@ -1084,37 +1114,12 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
             default:              $out = !self::is_field_effectively_empty($fieldValue); break;
         }
 
-        self::log_conditional_debug(
-            sprintf(
-                'evaluate_condition: operator=%s | field=%s | candidates=%s | normalized_primary=%s | condition_value=%s | result=%s',
-                $operator,
-                $fieldName,
-                implode(' || ', array_map(array(__CLASS__, 'conditional_debug_repr'), $candidates)),
-                self::conditional_debug_repr($norm),
-                self::conditional_debug_repr($condNorm),
-                $out ? 'true' : 'false'
-            )
-        );
-
         return $out;
-    }
-
-    private static function conditional_debug_repr($value, $maxLen = 300) {
-        if (is_array($value)) {
-            $value = wp_json_encode($value);
-        }
-        $s = (string) $value;
-        $s = preg_replace('/\s+/', ' ', $s);
-        if (strlen($s) > $maxLen) {
-            $s = substr($s, 0, $maxLen) . '…(len=' . strlen((string) $value) . ')';
-        }
-        return $s;
     }
 
     public static function conditional_tags_parser($id, $contentPdf, $preview = 0) {
 
         if( empty($id) || empty($contentPdf) ) {
-            self::log_conditional_debug( 'conditional_tags_parser: skip (empty id or content). id=' . (string) $id );
             return $contentPdf;
         }
 
@@ -1123,37 +1128,14 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
             $meta_conditionaltags = array();
         }
 
-        self::log_conditional_debug(
-            sprintf(
-                'conditional_tags_parser: START form_id=%s preview=%s | content_length=%d | meta_keys=%s',
-                (string) $id,
-                (string) $preview,
-                strlen($contentPdf),
-                empty($meta_conditionaltags) ? '(none)' : implode(',', array_keys($meta_conditionaltags))
-            )
-        );
-
         // Regex : [if field-name]content[else]alt content[/if]
         $pattern = '/\[if\s+([a-zA-Z0-9_-]+)\](.*?)(?:\[else\](.*?))?\[\/if\]/s';
-
-        $matchCount = preg_match_all($pattern, $contentPdf, $allMatches, PREG_SET_ORDER);
-        self::log_conditional_debug( 'conditional_tags_parser: regex matches count (initial)=' . (int) $matchCount );
 
         $callback = function($matches) use ($meta_conditionaltags, $preview) {
 
             $fieldName = $matches[1];
             $ifContent = $matches[2];
             $elseContent = isset($matches[3]) ? $matches[3] : '';
-
-            self::log_conditional_debug(
-                sprintf(
-                    '--- bloc [if %s] | if_branch_len=%d | else_branch_len=%d | if_branch_preview=%s',
-                    $fieldName,
-                    strlen($ifContent),
-                    strlen($elseContent),
-                    self::conditional_debug_repr($ifContent, 120)
-                )
-            );
 
             // Récupérer la valeur du champ
             if( $preview == 1 ) {
@@ -1162,67 +1144,22 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
                 $fieldValue = wpcf7_mail_replace_tags('[' . $fieldName . ']');
             }
 
-            $rawRepr = self::conditional_debug_repr($fieldValue);
-            $effEmpty = self::is_field_effectively_empty($fieldValue) ? 'yes' : 'no';
-            self::log_conditional_debug(
-                sprintf(
-                    'champ [%s]: wpcf7_mail_replace_tags reçu brut=%s | effectively_empty=%s',
-                    $fieldName,
-                    $rawRepr,
-                    $effEmpty
-                )
-            );
-
             // Si une condition est définie dans l'admin pour ce champ
             if( isset($meta_conditionaltags[$fieldName]) && !empty($meta_conditionaltags[$fieldName]['operator']) ) {
                 $operator = $meta_conditionaltags[$fieldName]['operator'];
                 $conditionValue = isset($meta_conditionaltags[$fieldName]['value']) ? $meta_conditionaltags[$fieldName]['value'] : '';
-                self::log_conditional_debug(
-                    sprintf(
-                        'meta admin pour [%s]: operator=%s | value=%s',
-                        $fieldName,
-                        $operator,
-                        self::conditional_debug_repr($conditionValue, 200)
-                    )
-                );
                 $result = self::evaluate_condition($fieldValue, $operator, $conditionValue, $fieldName, $preview);
             } else {
                 // Par défaut : afficher le bloc si le champ a une valeur réelle (hors espaces / HTML vide)
                 $result = !self::is_field_effectively_empty($fieldValue);
-                self::log_conditional_debug(
-                    sprintf(
-                        'pas de meta admin pour [%s]: résultat défaut (afficher si non vide)=%s',
-                        $fieldName,
-                        $result ? 'true (branche if)' : 'false (branche else)'
-                    )
-                );
             }
 
             $returned = $result ? $ifContent : $elseContent;
 
             // Remplacer les tags CF7 ([hobbies], etc.) dans la branche conservée — sinon ils restent bruts ou mal traités ensuite
             if( $preview != 1 && function_exists('wpcf7_mail_replace_tags') && $returned !== '' ) {
-                $lenBefore = strlen($returned);
                 $returned = wpcf7_mail_replace_tags($returned);
-                self::log_conditional_debug(
-                    sprintf(
-                        'wpcf7_mail_replace_tags sur branche [%s]: len %d -> %d | preview=%s',
-                        $fieldName,
-                        $lenBefore,
-                        strlen($returned),
-                        self::conditional_debug_repr($returned, 180)
-                    )
-                );
             }
-
-            self::log_conditional_debug(
-                sprintf(
-                    '--- résultat [if %s]: branche=%s | longueur_sortie_finale=%d',
-                    $fieldName,
-                    $result ? 'if' : 'else',
-                    strlen($returned)
-                )
-            );
 
             return $returned;
 
@@ -1233,20 +1170,8 @@ class WPCF7PDF_prepare extends cf7_sendpdf {
         $pass = 0;
         while( $pass < $maxPasses && preg_match($pattern, $contentPdf) ) {
             $pass++;
-            self::log_conditional_debug( 'conditional_tags_parser: passe ' . $pass );
             $contentPdf = preg_replace_callback($pattern, $callback, $contentPdf);
         }
-        if( $pass >= $maxPasses && preg_match($pattern, $contentPdf) ) {
-            self::log_conditional_debug( 'conditional_tags_parser: ATTENTION — limite de passes atteinte, [if] restants possibles' );
-        }
-
-        self::log_conditional_debug(
-            sprintf(
-                'conditional_tags_parser: END passes=%d content_length=%d',
-                $pass,
-                strlen($contentPdf)
-            )
-        );
 
         return $contentPdf;
     }

@@ -50,6 +50,7 @@ class WPCF7PDF_generate extends cf7_sendpdf {
         if( $referenceOfPdf=='' && ($preview==1 or $preview==2) ) { $referenceOfPdf = '3F7A8B43EA2F'; }
 
         require WPCF7PDF_DIR . 'mpdf/vendor/autoload.php';
+        require_once WPCF7PDF_DIR . 'classes/mpdf-fonts.php';
 
         if( isset($meta_values['pdf-font'])  ) {
             $fontPdf = esc_html($meta_values['pdf-font']);
@@ -72,7 +73,11 @@ class WPCF7PDF_generate extends cf7_sendpdf {
 
         $defaultFontConfig = (new Mpdf\Config\FontVariables())->getDefaults();
         $fontData = $defaultFontConfig['fontdata'];
-        
+
+        // Polices embarquées par le plugin (dossier /fonts, hors vendor)
+        $fontDirs[] = wpcf7pdf_get_fonts_dir();
+        $fontData = array_merge($fontData, wpcf7pdf_get_custom_fontdata());
+
         $folderFont = '';
         if ( is_dir(get_stylesheet_directory()."/pdffonts/") == true ) {
 
@@ -167,6 +172,7 @@ class WPCF7PDF_generate extends cf7_sendpdf {
 
         }
 
+        $mpdfConfig = array_merge($mpdfConfig, wpcf7pdf_get_mpdf_extra_config());
         $mpdf = new \Mpdf\Mpdf($mpdfConfig);
         $mpdf->autoScriptToLang = true;
         $mpdf->baseScript = 1;
@@ -349,7 +355,7 @@ class WPCF7PDF_generate extends cf7_sendpdf {
             
             // Conditions pour copier le fichier CSV
             $fileExists = file_exists($sourceFile);
-            $databseDisabled = empty($meta_values["pdf-disable-insert"]) || $meta_values["pdf-disable-insert"] === "fasle";
+            $databseDisabled = empty($meta_values["pdf-disable-insert"]) || $meta_values["pdf-disable-insert"] === "false";
             
             if( $fileExists && $databseDisabled ) {
                 copy($sourceFile, $destFile);
@@ -445,7 +451,7 @@ class WPCF7PDF_generate extends cf7_sendpdf {
             }
         }
         //add BOM to fix UTF-8 in Excel
-        fputs($fpCsv, $bom =( chr(0xEF) . chr(0xBB) . chr(0xBF) ));
+        fwrite($fpCsv, chr(0xEF) . chr(0xBB) . chr(0xBF)); /* phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- same stream as fputcsv() below (no WP_Filesystem equivalent for CSV streams). */
 
         // On va chercher le séparateur défini en paramètres
         if( isset($meta_values["csv-separate"]) && !empty($meta_values["csv-separate"]) ) { $csvSeparate = esc_html($meta_values["csv-separate"]); } else { $csvSeparate = ','; }
@@ -453,7 +459,8 @@ class WPCF7PDF_generate extends cf7_sendpdf {
         foreach ($csvlist as $csvfields) {
             $csvfields = str_replace("<br />", " ", $csvfields);
             $csvfields = str_replace("\r\n", " ", $csvfields);
-            fputcsv($fpCsv, $csvfields, $csvSeparate); /* phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fputs */
+            // $escape explicite (déprécié sinon depuis PHP 8.4) ; '' = CSV conforme RFC 4180 (PHP >= 7.4)
+            fputcsv($fpCsv, $csvfields, $csvSeparate, '"', ''); /* phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fputs */
         }
         fclose($fpCsv); /* phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose */
 

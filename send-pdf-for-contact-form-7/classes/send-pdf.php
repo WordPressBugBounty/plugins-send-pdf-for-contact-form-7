@@ -1,5 +1,8 @@
 <?php
 
+defined( 'ABSPATH' )
+	or die( 'No direct load ! ' );
+
 class cf7_sendpdf {
 
     protected static $instance;
@@ -46,11 +49,14 @@ class cf7_sendpdf {
         add_action( 'admin_enqueue_scripts', array( $this, 'wpcf7pdf_codemirror_enqueue_scripts' ) );
         add_filter( 'plugin_action_links', array( $this, 'wpcf7pdf_plugin_actions' ), 10, 2 );
         add_action( 'admin_head', array( $this, 'wpcf7pdf_admin_head' ) );
+        add_action( 'admin_init', array( $this, 'wpcf7pdf_process_delete_config' ), 1 );
         add_action( 'admin_init', array( $this, 'wpcf7pdf_process_settings_import' ) );
         add_action( 'admin_init', array( $this, 'wpcf7pdf_process_settings_export' ) );
         add_action( 'wpcf7_before_send_mail', array( $this, 'wpcf7pdf_send_pdf' ) );
         // Ajoute des champs cachés
         add_filter('wpcf7_form_hidden_fields', array( $this, 'wpcf7pdf_form_hidden_fields'), 10, 1);
+        // Jeton signé renvoyé au navigateur après envoi, pour la page de redirection (shortcodes [wpcf7pdf_data] / [wpcf7pdf_download])
+        add_filter( 'wpcf7_feedback_response', array( $this, 'wpcf7pdf_feedback_response' ), 10, 2 );
         // Use ajax
         add_action( 'wp_ajax_wpcf7pdf_js_action', array( $this, 'wpcf7pdf_js_action' ) );
         add_action( 'wp_ajax_nopriv_wpcf7pdf_js_action', array( $this, 'wpcf7pdf_js_action' ) );
@@ -62,20 +68,20 @@ class cf7_sendpdf {
         // on affiche les scripts footer
         add_action( 'wp_footer', array( $this, 'wpcf7_add_footer' ), 90 );
         
-        if( isset($_GET['_wpnonce']) && wp_verify_nonce($_GET['_wpnonce'], 'csv_security') ) {
+        if( isset($_GET['_wpnonce']) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), 'csv_security' ) ) {
 
-            $capability = apply_filters( 'wpcf7pdf_modify_capability', WPCF7_ADMIN_READ_CAPABILITY );
-            if ( isset($capability) && !empty( $capability ) ) { 
+            if ( current_user_can( self::wpcf7pdf_capability() ) ) {
 
-                if( isset($_GET['csv']) && intval($_GET['csv']) && $_GET['csv']==1 ) {
-                    $csv_output = $this->wpcf7_export_csv( esc_html($_GET['idform']) );
+                if( isset( $_GET['csv'], $_GET['idform'] ) && 1 === absint( $_GET['csv'] ) ) {
+                    $csv_form_id = absint( $_GET['idform'] );
+                    $csv_output = $this->wpcf7_export_csv( $csv_form_id );
                     
                     header("Pragma: public");
                     header("Expires: 0");
                     header("Cache-Control: must-revalidate, post-check=0, pre-check=0");
                     header("Cache-Control: private", false);
                     //header("Content-Type: application/octet-stream");
-                    header("Content-Disposition: attachment; filename=\"sendpdfcf7_export_".esc_html($_GET['idform']).".csv\";" );
+                    header("Content-Disposition: attachment; filename=\"sendpdfcf7_export_".$csv_form_id.".csv\";" );
                     header("Content-Transfer-Encoding: binary");
                     header('Content-Type: text/csv; charset=utf-8');
                     //header('Content-Length: '. strlen($encoded_csv));
@@ -101,12 +107,12 @@ class cf7_sendpdf {
     public static function wpcf7pdf_hide() {
 
 		if ( ! empty( $_GET['wpcf7pdf-hide-notice'] ) ) {
-			if ( ! wp_verify_nonce( $_GET['_wpcf7pdf_notice_nonce'], 'wpcf7pdf_hide_notices_nonce' ) ) {
+			if ( ! isset( $_GET['_wpcf7pdf_notice_nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpcf7pdf_notice_nonce'] ) ), 'wpcf7pdf_hide_notices_nonce' ) ) {
 				wp_die( esc_html__( 'Please refresh the page and retry action.', 'send-pdf-for-contact-form-7' ) );
 			}
 
 			$notices = get_option( 'wpcf7pdf_admin_notices', array() );
-			$notices[] = $_GET['wpcf7pdf-hide-notice'];
+			$notices[] = sanitize_text_field( wp_unslash( $_GET['wpcf7pdf-hide-notice'] ) );
 			update_option( 'wpcf7pdf_admin_notices', $notices );
 		}
 	}
@@ -126,17 +132,144 @@ class cf7_sendpdf {
         }
     }
 
+    /**
+     * Capability required to access and manage Send PDF (settings page, submissions listing,
+     * CSV export, deletions). Defaults to 'manage_options' (administrators).
+     * CF7 defines WPCF7_ADMIN_READ_CAPABILITY as 'edit_posts' (contributors), which is too permissive
+     * here because the plugin exposes visitors' personal data and destructive actions.
+     * Can be changed with the 'wpcf7pdf_modify_capability' filter.
+     *
+     * @return string
+     */
+    public static function wpcf7pdf_capability() {
+        $capability = apply_filters( 'wpcf7pdf_modify_capability', 'manage_options' );
+        return ( is_string( $capability ) && '' !== $capability ) ? $capability : 'manage_options';
+    }
 
+    /**
+     * Durée de validité (secondes) du lien signé vers la page de redirection. 1 heure par défaut.
+     * Modifiable avec le filtre 'wpcf7pdf_reference_link_lifetime'.
+     *
+     * @return int
+     */
+    /**
+     * Filtre le contenu HTML du PDF avant génération.
+     * Nouveau nom préfixé : 'wpcf7pdf_filter_content'. L'ancien hook 'pl_filter_content' reste supporté (déprécié).
+     *
+     * @param string $content     Contenu HTML.
+     * @param array  $posted_data Données envoyées.
+     * @return string
+     */
+    public static function wpcf7pdf_filter_content( $content, $posted_data ) {
+        $content = apply_filters( 'wpcf7pdf_filter_content', $content, $posted_data );
+        if ( has_filter( 'pl_filter_content' ) ) {
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- legacy hook kept for backward compatibility.
+            $content = apply_filters_deprecated( 'pl_filter_content', array( $content, $posted_data ), '1.0.3.13', 'wpcf7pdf_filter_content' );
+        }
+        return $content;
+    }
+
+    public static function wpcf7pdf_reference_link_lifetime() {
+        $lifetime = (int) apply_filters( 'wpcf7pdf_reference_link_lifetime', HOUR_IN_SECONDS );
+        return $lifetime > 0 ? $lifetime : HOUR_IN_SECONDS;
+    }
+
+    /**
+     * Signature HMAC d'une référence et de sa date d'expiration (clé secrète du site).
+     *
+     * @param string $reference Référence nettoyée.
+     * @param int    $expires   Timestamp d'expiration.
+     * @return string
+     */
+    public static function wpcf7pdf_reference_token( $reference, $expires ) {
+        return hash_hmac( 'sha256', 'wpcf7pdf|' . $reference . '|' . (int) $expires, wp_salt( 'auth' ) );
+    }
+
+    /**
+     * Vérifie le lien de la page de redirection (pdf-reference + pdf-token + pdf-expires).
+     * Sans jeton valide et non expiré, la référence seule ne donne plus accès aux données de la soumission.
+     *
+     * @return string|false Référence validée, ou false.
+     */
+    public static function wpcf7pdf_verify_reference_request() {
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- accès protégé par le jeton HMAC ci-dessous.
+        if ( empty( $_GET['pdf-reference'] ) || empty( $_GET['pdf-token'] ) || empty( $_GET['pdf-expires'] ) ) {
+            return false;
+        }
+        $reference = preg_replace( '/[^A-Za-z0-9_-]/', '', sanitize_text_field( wp_unslash( $_GET['pdf-reference'] ) ) );
+        $token     = preg_replace( '/[^a-f0-9]/', '', strtolower( sanitize_text_field( wp_unslash( $_GET['pdf-token'] ) ) ) );
+        $expires   = absint( $_GET['pdf-expires'] );
+        // phpcs:enable
+
+        if ( strlen( $reference ) < 8 || strlen( $reference ) > 40 || '' === $token ) {
+            return false;
+        }
+        $now = time();
+        if ( $expires < $now || $expires > $now + self::wpcf7pdf_reference_link_lifetime() + 300 ) {
+            return false;
+        }
+        if ( ! hash_equals( self::wpcf7pdf_reference_token( $reference, $expires ), $token ) ) {
+            return false;
+        }
+        return $reference;
+    }
+
+    /**
+     * Ajoute à la réponse REST de Contact Form 7 (formulaire envoyé) le jeton signé de la référence,
+     * utilisé par le script de redirection vers la page "page_next".
+     */
+    function wpcf7pdf_feedback_response( $response, $result ) {
+
+        if ( ! is_array( $response ) || empty( $response['status'] ) || 'mail_sent' !== $response['status'] ) {
+            return $response;
+        }
+        if ( ! class_exists( 'WPCF7_Submission' ) ) {
+            return $response;
+        }
+        $submission = WPCF7_Submission::get_instance();
+        if ( ! $submission ) {
+            return $response;
+        }
+        $contact_form = $submission->get_contact_form();
+        if ( ! $contact_form ) {
+            return $response;
+        }
+        $meta_values = get_post_meta( $contact_form->id(), '_wp_cf7pdf', true );
+        if ( empty( $meta_values['page_next'] ) || ! is_numeric( $meta_values['page_next'] ) || (int) $meta_values['page_next'] < 1 ) {
+            return $response;
+        }
+        $posted = $submission->get_posted_data( 'wpcf7cfpdf_hidden_reference' );
+        if ( is_array( $posted ) ) {
+            $posted = reset( $posted );
+        }
+        // Même nettoyage que lors de l'enregistrement de la soumission (même requête => même référence)
+        $reference = self::wpcf7pdf_sanitize_reference( $posted );
+        $expires   = time() + self::wpcf7pdf_reference_link_lifetime();
+
+        $response['wpcf7pdf'] = array(
+            'reference' => $reference,
+            'token'     => self::wpcf7pdf_reference_token( $reference, $expires ),
+            'expires'   => $expires,
+        );
+        return $response;
+    }
 
     function wpcf7pdf_js_action() {
 
         global $wpdb;
 
-        $id = sanitize_text_field($_POST['element_id']);
-        $idform = sanitize_text_field($_POST['form_id']);
-        $nonce = sanitize_text_field($_POST['nonce']);
+        if ( ! current_user_can( self::wpcf7pdf_capability() ) ) {
+            echo 'error js action';
+            die();
+        }
 
-        if( wp_verify_nonce($nonce, 'delete_record-'.$id) ) {
+        $id    = isset( $_POST['element_id'] ) ? absint( $_POST['element_id'] ) : 0;
+        $nonce = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
+
+        if( $id > 0 && wp_verify_nonce($nonce, 'delete_record-'.$id) ) {
+
+            // va chercher le nom du PDF AVANT de supprimer la ligne (sinon le fichier n'est jamais supprimé)
+            $resultFile = WPCF7PDF_settings::get($id);
 
             // Supprime dans la table des PDF 'PREFIX_wpcf7pdf_files'
             $resultOptions = WPCF7PDF_settings::delete($id);
@@ -145,9 +278,6 @@ class cf7_sendpdf {
 
                 // On récupère le dossier upload de WP
                 $upload_dir = wp_upload_dir();
-
-                // va chercher le nom du PDF
-                $resultFile = WPCF7PDF_settings::get($id);
 
                 if( isset($resultFile) && !empty($resultFile) ) {
                     // Sécurisation contre Path Traversal
@@ -239,99 +369,350 @@ class cf7_sendpdf {
 
     }
     
-     /**
-     * Process a settings export that generates a .json file of the erident settings
+    /**
+     * Reset Send PDF metas for a form and redirect (must run on admin_init before any HTML output).
      */
-    function wpcf7pdf_process_settings_export() {
+    function wpcf7pdf_process_delete_config() {
 
-        if(empty( $_POST['wpcf7_action']) || 'export_settings' != $_POST['wpcf7_action'])
+        if ( empty( $_POST['action'] ) || 'update' !== $_POST['action'] ) {
             return;
-
-        if(!wp_verify_nonce($_POST['wpcf7_export_nonce'], 'go_export_nonce' ))
+        }
+        if ( empty( $_POST['deleteconfig'] ) || 'true' !== $_POST['deleteconfig'] ) {
             return;
-
-        if(!current_user_can('manage_options') )
+        }
+        if ( empty( $_POST['security-sendform'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['security-sendform'] ) ), 'go-sendform' ) ) {
             return;
+        }
+        if ( empty( $_POST['idform'] ) || ! is_numeric( $_POST['idform'] ) || (int) $_POST['idform'] < 1 ) {
+            return;
+        }
+        if ( ! current_user_can( 'manage_options' ) ) {
+            return;
+        }
 
-        if(empty($_POST['wpcf7pdf_export_id']))
-        return;
+        $form_id = (int) $_POST['idform'];
 
-        $settings = get_post_meta(sanitize_text_field($_POST['wpcf7pdf_export_id']), '_wp_cf7pdf', true);
+        delete_post_meta( $form_id, '_wp_cf7pdf' );
+        delete_post_meta( $form_id, '_wp_cf7pdf_fields' );
+        delete_post_meta( $form_id, '_wp_cf7pdf_fields_scan' );
+        delete_post_meta( $form_id, '_wp_cf7pdf_customtagsname' );
+        delete_post_meta( $form_id, '_wp_cf7pdf_conditionalfieldsname' );
+        delete_post_meta( $form_id, '_wp_cf7pdf_limit' );
 
-        ignore_user_abort(true);
-
-        nocache_headers();
-        header('Content-Type: application/json; charset=utf-8');
-        header('Content-Disposition: attachment; filename=wpcf7pdf-settings-export-'.esc_html($_POST['wpcf7pdf_export_id']).'-'.gmdate('m-d-Y').'.json');
-        header("Expires: 0");
-
-        echo wp_json_encode($settings);
+        wp_safe_redirect( admin_url( 'admin.php?page=wpcf7-send-pdf&deleted=1' ) );
         exit;
     }
 
     /**
-     * Process a settings import from a json file
+     * Post meta keys included in a full Send PDF backup (per Contact Form 7 post).
+     *
+     * @return string[]
+     */
+    private function wpcf7pdf_backup_meta_keys() {
+        $keys = array(
+            '_wp_cf7pdf',
+            '_wp_cf7pdf_fields',
+            '_wp_cf7pdf_fields_scan',
+            '_wp_cf7pdf_customtagsname',
+            '_wp_cf7pdf_conditionalfieldsname',
+            '_wp_cf7pdf_limit',
+        );
+
+        /**
+         * Filter the list of post meta keys exported/imported for a form backup.
+         *
+         * @param string[] $keys Meta keys (must stay post meta names, e.g. prefixed with _wp_cf7pdf).
+         */
+        return apply_filters( 'wpcf7pdf_backup_meta_keys', $keys );
+    }
+
+    /**
+     * Build the JSON-serializable backup payload for one CF7 form ID.
+     *
+     * @param int $form_id Post ID of the wpcf7_contact_form.
+     * @return array
+     */
+    private function wpcf7pdf_build_full_backup_package( $form_id ) {
+        $form_id = (int) $form_id;
+        $meta    = array();
+        foreach ( $this->wpcf7pdf_backup_meta_keys() as $key ) {
+            $meta[ $key ] = get_post_meta( $form_id, $key, true );
+        }
+
+        return array(
+            'wpcf7_send_pdf_backup' => array(
+                'version'        => 2,
+                'plugin_version' => defined( 'WPCF7PDF_VERSION' ) ? WPCF7PDF_VERSION : '',
+                'exported_at'    => gmdate( 'c' ),
+                'source_form_id' => $form_id,
+                'meta'           => $meta,
+            ),
+        );
+    }
+
+    /**
+     * Decode backup JSON: full package (v2) or legacy root object (= _wp_cf7pdf only).
+     *
+     * @param string $raw File contents.
+     * @return array{meta: array<string,mixed>, legacy: bool}|array{error: string}
+     */
+    private function wpcf7pdf_parse_backup_file_contents( $raw ) {
+        $raw = is_string( $raw ) ? trim( $raw ) : '';
+        if ( '' === $raw ) {
+            return array( 'error' => esc_html__( 'The import file is empty.', 'send-pdf-for-contact-form-7' ) );
+        }
+
+        $data = json_decode( $raw, true );
+        if ( JSON_ERROR_NONE !== json_last_error() || null === $data ) {
+            return array( 'error' => esc_html__( 'Invalid JSON file.', 'send-pdf-for-contact-form-7' ) );
+        }
+
+        if ( isset( $data['wpcf7_send_pdf_backup'] ) && is_array( $data['wpcf7_send_pdf_backup'] ) ) {
+            $inner = $data['wpcf7_send_pdf_backup'];
+            if ( ! isset( $inner['meta'] ) || ! is_array( $inner['meta'] ) ) {
+                return array( 'error' => esc_html__( 'Backup file is missing meta data.', 'send-pdf-for-contact-form-7' ) );
+            }
+            $allowed = $this->wpcf7pdf_backup_meta_keys();
+            $meta    = array();
+            foreach ( $allowed as $key ) {
+                $meta[ $key ] = array_key_exists( $key, $inner['meta'] ) ? $inner['meta'][ $key ] : false;
+            }
+
+            return array( 'meta' => $meta, 'legacy' => false );
+        }
+
+        if ( ! is_array( $data ) ) {
+            return array( 'error' => esc_html__( 'Unrecognized backup format.', 'send-pdf-for-contact-form-7' ) );
+        }
+
+        return array(
+            'meta'   => array( '_wp_cf7pdf' => $data ),
+            'legacy' => true,
+        );
+    }
+
+    /**
+     * Persist imported meta on the target form (sanitized).
+     *
+     * @param int                  $target_form_id Destination CF7 post ID.
+     * @param array<string,mixed>  $meta           Key => value as decoded from JSON.
+     * @param bool                 $legacy         If true, only _wp_cf7pdf is applied when present.
+     */
+    private function wpcf7pdf_apply_imported_meta( $target_form_id, $meta, $legacy ) {
+        $target_form_id = (int) $target_form_id;
+
+        foreach ( $this->wpcf7pdf_backup_meta_keys() as $key ) {
+            if ( $legacy && '_wp_cf7pdf' !== $key ) {
+                continue;
+            }
+            if ( ! array_key_exists( $key, $meta ) ) {
+                continue;
+            }
+
+            $val = $meta[ $key ];
+
+            switch ( $key ) {
+                case '_wp_cf7pdf':
+                    $row = is_array( $val ) ? $val : array();
+                    $san = WPCF7PDF_settings::sanitize_settings_row( $row );
+                    if ( false === $san ) {
+                        $san = array();
+                    }
+                    update_post_meta( $target_form_id, '_wp_cf7pdf', $san );
+                    break;
+
+                case '_wp_cf7pdf_fields':
+                case '_wp_cf7pdf_fields_scan':
+                case '_wp_cf7pdf_customtagsname':
+                    if ( false === $val || null === $val || '' === $val ) {
+                        delete_post_meta( $target_form_id, $key );
+                        break;
+                    }
+                    if ( ! is_array( $val ) ) {
+                        delete_post_meta( $target_form_id, $key );
+                        break;
+                    }
+                    $san = WPCF7PDF_settings::sanitize_settings_row( $val );
+                    if ( false === $san || array() === $san ) {
+                        delete_post_meta( $target_form_id, $key );
+                    } else {
+                        update_post_meta( $target_form_id, $key, $san );
+                    }
+                    break;
+
+                case '_wp_cf7pdf_conditionalfieldsname':
+                    if ( false === $val || null === $val || '' === $val ) {
+                        delete_post_meta( $target_form_id, $key );
+                        break;
+                    }
+                    $san = WPCF7PDF_settings::sanitize_conditional_fields_import( $val );
+                    if ( array() === $san ) {
+                        delete_post_meta( $target_form_id, $key );
+                    } else {
+                        update_post_meta( $target_form_id, $key, $san );
+                    }
+                    break;
+
+                case '_wp_cf7pdf_limit':
+                    if ( false === $val || null === $val || '' === $val ) {
+                        delete_post_meta( $target_form_id, $key );
+                        break;
+                    }
+                    update_post_meta( $target_form_id, $key, sanitize_text_field( (string) $val ) );
+                    break;
+
+                default:
+                    if ( 0 !== strpos( $key, '_wp_cf7pdf' ) ) {
+                        break;
+                    }
+                    if ( false === $val || null === $val || '' === $val ) {
+                        delete_post_meta( $target_form_id, $key );
+                        break;
+                    }
+                    if ( is_array( $val ) ) {
+                        $san = WPCF7PDF_settings::sanitize_settings_row( $val );
+                        if ( false === $san || array() === $san ) {
+                            delete_post_meta( $target_form_id, $key );
+                        } else {
+                            update_post_meta( $target_form_id, $key, $san );
+                        }
+                    } else {
+                        update_post_meta( $target_form_id, $key, sanitize_text_field( (string) $val ) );
+                    }
+                    break;
+            }
+        }
+    }
+
+    /**
+     * Export all Send PDF metas for the current form as a JSON backup file.
+     */
+    function wpcf7pdf_process_settings_export() {
+
+        if ( empty( $_POST['wpcf7_action'] ) || 'export_settings' !== $_POST['wpcf7_action'] ) {
+            return;
+        }
+
+        if ( ! isset( $_POST['wpcf7_export_nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['wpcf7_export_nonce'] ) ), 'go_export_nonce' ) ) {
+            return;
+        }
+
+        if ( ! current_user_can( 'manage_options' ) ) {
+            return;
+        }
+
+        if ( empty( $_POST['wpcf7pdf_export_id'] ) ) {
+            return;
+        }
+
+        $form_id = (int) sanitize_text_field( wp_unslash( $_POST['wpcf7pdf_export_id'] ) );
+        $package = $this->wpcf7pdf_build_full_backup_package( $form_id );
+
+        ignore_user_abort( true );
+
+        nocache_headers();
+        header( 'Content-Type: application/json; charset=utf-8' );
+        header( 'Content-Disposition: attachment; filename=wpcf7pdf-full-settings-export-' . $form_id . '-' . gmdate( 'm-d-Y' ) . '.json' );
+        header( 'Expires: 0' );
+
+        echo wp_json_encode( $package, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE );
+        exit;
+    }
+
+    /**
+     * Import Send PDF metas from a JSON backup (full v2 or legacy single-object).
      */
     function wpcf7pdf_process_settings_import() {
 
-        if (empty($_POST)) return false;
-        //check_admin_referer('wpcf7_import_nonce');
+        if ( empty( $_POST ) ) {
+            return false;
+        }
 
-        if(empty($_POST['wpcf7_action']) || 'import_settings' != $_POST['wpcf7_action'])
+        if ( empty( $_POST['wpcf7_action'] ) || 'import_settings' !== $_POST['wpcf7_action'] ) {
             return;
+        }
 
-        if(!wp_verify_nonce( $_POST['wpcf7_import_nonce'], 'go_import_nonce' ))
+        if ( ! isset( $_POST['wpcf7_import_nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['wpcf7_import_nonce'] ) ), 'go_import_nonce' ) ) {
             return;
+        }
 
-        if(!current_user_can( 'manage_options'))
+        if ( ! current_user_can( 'manage_options' ) ) {
             return;
-
-        if(empty($_POST['wpcf7pdf_import_id']))
-        return;
-
-        // Vérification de la taille maximale (2MB)
-        $max_size = 2 * 1024 * 1024;
-        if ($_FILES['wpcf7_import_file']['size'] > $max_size) {
-            wp_die(esc_html__('Le fichier est trop volumineux. Taille maximale autorisée : 2MB', 'wp-maintenance'));
         }
 
-        $extension = strtolower(pathinfo($_FILES['wpcf7_import_file']['name'], PATHINFO_EXTENSION));
-        if($extension != 'json') {
-            wp_die( esc_html__( 'Please upload a valid .json file', 'send-pdf-for-contact-form-7' ) );
-        }
-        // Vérification du type MIME
-        $finfo = finfo_open(FILEINFO_MIME_TYPE);
-        $mime_type = finfo_file($finfo, $_FILES['wpcf7_import_file']['tmp_name']);
-        finfo_close($finfo);
-        if ($mime_type !== 'application/json') {
-            wp_die(esc_html__('Type de fichier non autorisé. Seuls les fichiers JSON sont acceptés.', 'wp-maintenance'));
+        if ( empty( $_POST['wpcf7pdf_import_id'] ) ) {
+            return;
         }
 
-        $import_file = $_FILES['wpcf7_import_file']['tmp_name'];
-
-        if(empty($import_file) ) {
-            wp_die( esc_html__( 'Please upload a file to import', 'send-pdf-for-contact-form-7' ) );
+        if ( ! function_exists( 'wp_handle_sideload' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/file.php';
         }
 
-        $import = ! empty( $_FILES['wpcf7_import_file'] ) && is_array( $_FILES['wpcf7_import_file'] ) && isset( $_FILES['wpcf7_import_file']['type'], $_FILES['wpcf7_import_file']['name'] ) ? $_FILES['wpcf7_import_file'] : array();
+        if ( empty( $_FILES['wpcf7_import_file'] ) || ! is_array( $_FILES['wpcf7_import_file'] ) ) {
+            wp_die( esc_html__( 'Please upload a file to import.', 'send-pdf-for-contact-form-7' ) );
+        }
 
-        $_post_action    = isset($_POST['wpcf7_action']) ? $_POST['wpcf7_action'] : '';
-        $_POST['action'] = 'wp_handle_sideload';
-        $file            = wp_handle_sideload( $import, array( 'mimes' => array( 'json' => 'application/json' ) ) );
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- uploaded file array: error/size/extension/MIME validated below, then handled by wp_handle_sideload().
+        $file = $_FILES['wpcf7_import_file'];
+        if ( ! isset( $file['error'] ) || UPLOAD_ERR_OK !== (int) $file['error'] || empty( $file['tmp_name'] ) ) {
+            wp_die( esc_html__( 'File upload failed. Please try again.', 'send-pdf-for-contact-form-7' ) );
+        }
+
+        $max_size = 8 * 1024 * 1024;
+        if ( isset( $file['size'] ) && (int) $file['size'] > $max_size ) {
+            wp_die( esc_html__( 'The file is too large. Maximum size allowed: 8 MB.', 'send-pdf-for-contact-form-7' ) );
+        }
+
+        $extension = strtolower( pathinfo( isset( $file['name'] ) ? $file['name'] : '', PATHINFO_EXTENSION ) );
+        if ( 'json' !== $extension ) {
+            wp_die( esc_html__( 'Please upload a valid .json file.', 'send-pdf-for-contact-form-7' ) );
+        }
+
+        $allowed_mimes = array( 'application/json', 'text/plain', 'text/json', 'application/octet-stream' );
+        if ( function_exists( 'finfo_open' ) ) {
+            $finfo     = finfo_open( FILEINFO_MIME_TYPE );
+            $mime_type = $finfo ? finfo_file( $finfo, $file['tmp_name'] ) : '';
+            // finfo_close() is deprecated as of PHP 8.1 ; the finfo resource/object is freed automatically when it goes out of scope.
+            if ( $mime_type && ! in_array( $mime_type, $allowed_mimes, true ) ) {
+                wp_die( esc_html__( 'Disallowed file type. Please upload a UTF-8 JSON export from this plugin.', 'send-pdf-for-contact-form-7' ) );
+            }
+        }
+
+        $_post_action     = isset( $_POST['wpcf7_action'] ) ? sanitize_text_field( wp_unslash( $_POST['wpcf7_action'] ) ) : '';
+        $_POST['action']  = 'wp_handle_sideload';
+        $sideloaded       = wp_handle_sideload(
+            $file,
+            array(
+                'mimes' => array(
+                    'json' => 'application/json',
+                ),
+            )
+        );
         $_POST['action'] = $_post_action;
-        if ( ! isset( $file['file'] ) ) {
-            return;
+
+        if ( ! empty( $sideloaded['error'] ) ) {
+            wp_die( esc_html( $sideloaded['error'] ) );
         }
-        $filesystem      = WPCF7PDF_settings::wpcf7pdf_get_filesystem();
-        $settings        = $filesystem->get_contents( $file['file'] );
-	    $settings        = maybe_unserialize( $settings );
 
-        // Retrieve the settings from the file and convert the json object to an array.
-        $settings = (array) json_decode($settings);
-        update_post_meta(sanitize_text_field($_POST['wpcf7pdf_import_id']), '_wp_cf7pdf', $settings);
+        if ( empty( $sideloaded['file'] ) || ! is_readable( $sideloaded['file'] ) ) {
+            wp_die( esc_html__( 'Could not read the uploaded file.', 'send-pdf-for-contact-form-7' ) );
+        }
 
-        echo '<div id="message" class="updated fade"><p><strong>' . esc_html__('New settings imported successfully!', 'send-pdf-for-contact-form-7') . '</strong></p></div>';
+        $filesystem = WPCF7PDF_settings::wpcf7pdf_get_filesystem();
+        $raw        = $filesystem->get_contents( $sideloaded['file'] );
+        if ( is_string( $sideloaded['file'] ) && file_exists( $sideloaded['file'] ) ) {
+            wp_delete_file( $sideloaded['file'] );
+        }
 
+        $parsed = $this->wpcf7pdf_parse_backup_file_contents( $raw );
+        if ( isset( $parsed['error'] ) ) {
+            wp_die( esc_html( $parsed['error'] ) );
+        }
+
+        $target_id = (int) sanitize_text_field( wp_unslash( $_POST['wpcf7pdf_import_id'] ) );
+        $this->wpcf7pdf_apply_imported_meta( $target_id, $parsed['meta'], ! empty( $parsed['legacy'] ) );
+
+        echo '<div id="message" class="updated fade"><p><strong>' . esc_html__( 'Settings imported successfully.', 'send-pdf-for-contact-form-7' ) . '</strong></p></div>';
     }
     
     function wpcf7pdf_dashboard_html_page() {
@@ -422,10 +803,13 @@ class cf7_sendpdf {
     
     function wpcf7pdf_add_admin() {
 
-        $capability = apply_filters( 'wpcf7pdf_modify_capability', WPCF7_ADMIN_READ_CAPABILITY );
+        $capability = self::wpcf7pdf_capability();
         
-        if ( isset($capability) && !empty( $capability ) ) { 
-            add_submenu_page( 'wpcf7',
+        if ( isset($capability) && !empty( $capability ) ) {
+            // Versions récentes de CF7 : le menu principal est devenu 'wpcf7-dashboard' ('wpcf7' n'est plus qu'un sous-menu)
+            global $admin_page_hooks;
+            $parent_slug = isset( $admin_page_hooks['wpcf7-dashboard'] ) ? 'wpcf7-dashboard' : 'wpcf7';
+            add_submenu_page( $parent_slug,
             __('Options for CF7 Send PDF', 'send-pdf-for-contact-form-7'),
             __('Create PDF', 'send-pdf-for-contact-form-7'),
             $capability, 'wpcf7-send-pdf',
@@ -471,7 +855,7 @@ class cf7_sendpdf {
         global $wpdb;
         $wpdb->ma_table_wpcf7pdf = $wpdb->prefix.'wpcf7pdf_files';
         $wpdb->tables[] = 'ma_table_wpcf7pdf';
-        $showTable = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $wpdb->ma_table_wpcf7pdf));
+        $showTable = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $wpdb->ma_table_wpcf7pdf)); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- one-time check of the plugin's own table on activation/upgrade.
         /* Création des tables nécessaires */
         if( $showTable != $wpdb->ma_table_wpcf7pdf) {
 
@@ -491,6 +875,78 @@ class cf7_sendpdf {
 
     }
 
+    /**
+     * Encode form submission row data for DB storage (JSON, flat scalar list only).
+     *
+     * @param array $data Indexed list of submission values.
+     * @return string|false JSON string or false when input is invalid.
+     */
+    public static function wpcf7pdf_encode_submission_data( $data ) {
+        if ( ! is_array( $data ) ) {
+            return false;
+        }
+
+        $safe = array();
+        foreach ( $data as $value ) {
+            if ( is_scalar( $value ) || null === $value ) {
+                $safe[] = ( null === $value ) ? '' : (string) $value;
+            } else {
+                $safe[] = '';
+            }
+        }
+
+        return wp_json_encode( $safe );
+    }
+
+    /**
+     * Validate decoded submission row data (flat list of scalars only).
+     *
+     * @param mixed $data Decoded payload.
+     * @return array|false
+     */
+    private static function wpcf7pdf_validate_submission_data( $data ) {
+        if ( ! is_array( $data ) ) {
+            return false;
+        }
+
+        $safe = array();
+        foreach ( $data as $value ) {
+            if ( is_object( $value ) || is_array( $value ) ) {
+                return false;
+            }
+            $safe[] = is_scalar( $value ) ? (string) $value : '';
+        }
+
+        return $safe;
+    }
+
+    /**
+     * Decode stored submission row data (JSON preferred; legacy PHP serialize without objects).
+     *
+     * @param string $raw Raw DB value.
+     * @return array|false
+     */
+    public static function wpcf7pdf_decode_submission_data( $raw ) {
+        if ( ! is_string( $raw ) || '' === $raw ) {
+            return false;
+        }
+
+        $decoded = json_decode( $raw, true );
+        if ( JSON_ERROR_NONE === json_last_error() && is_array( $decoded ) ) {
+            return self::wpcf7pdf_validate_submission_data( $decoded );
+        }
+
+        // Legacy rows written with serialize() by older plugin versions.
+        if ( preg_match( '/^[aOs]:\d/', $raw ) ) {
+            $decoded = @unserialize( $raw, array( 'allowed_classes' => false ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize
+            if ( is_array( $decoded ) ) {
+                return self::wpcf7pdf_validate_submission_data( $decoded );
+            }
+        }
+
+        return false;
+    }
+
     function save($id, $data, $reference='-', $file = '', $file2 = '') {
 
         global $wpdb;
@@ -499,9 +955,13 @@ class cf7_sendpdf {
         if( isset($meta_values["pdf-name"]) && !empty($meta_values["pdf-name"]) ) {
             $namePDF = esc_html(trim($meta_values["pdf-name"]));
             $namePDF = str_replace(' ', '-', $namePDF);
+            $encoded_data = self::wpcf7pdf_encode_submission_data( $data );
+            if ( false === $encoded_data ) {
+                return;
+            }
             $dataTab = array(
                 'wpcf7pdf_id_form' => sanitize_text_field($id),
-                'wpcf7pdf_data' => sanitize_textarea_field($data),
+                'wpcf7pdf_data' => $encoded_data,
                 'wpcf7pdf_reference' => $reference,
                 'wpcf7pdf_files' => sanitize_url($file),
                 'wpcf7pdf_files2' => sanitize_url($file2)
@@ -524,7 +984,7 @@ class cf7_sendpdf {
             $idForm = $id;
         }
 
-        if( empty($idForm) ) { wp_redirect( 'admin.php?page=wpcf7-send-pdf&deleted=1' ); die('No ID Form'); }
+        if( empty($idForm) ) { wp_safe_redirect( admin_url( 'admin.php?page=wpcf7-send-pdf&deleted=1' ) ); exit; }
 
         // Je fais appelle aux fonctions pour donner une valeur au nom.
         $meta_values = get_post_meta(sanitize_textarea_field($idForm), '_wp_cf7pdf', true);
@@ -577,6 +1037,22 @@ class cf7_sendpdf {
 
     }
 
+    // Le champ "wpcf7cfpdf_hidden_reference" est un champ caché modifiable côté client :
+    // on le restreint à des caractères sûrs pour éviter tout Path Traversal dans les noms de fichiers générés.
+    // Une référence vide ou trop courte (< 8 caractères) est remplacée par une référence aléatoire
+    // générée côté serveur, identique pour tous les hooks d'une même requête.
+    static function wpcf7pdf_sanitize_reference( $reference ) {
+        static $fallback = null;
+        $clean = substr( preg_replace( '/[^A-Za-z0-9_-]/', '', (string) $reference ), 0, 40 );
+        if ( strlen( $clean ) >= 8 ) {
+            return $clean;
+        }
+        if ( null === $fallback ) {
+            $fallback = bin2hex( random_bytes( 8 ) );
+        }
+        return $fallback;
+    }
+
     function uniqidReal($lenght = 13) {
         // uniqid gives 13 chars, but you could adjust it to your needs.
         if (function_exists("random_bytes")) {
@@ -597,7 +1073,7 @@ class cf7_sendpdf {
         $nonce = wp_create_nonce('cf7-redirect-id');
         $fields['redirect_nonce'] = $nonce;
         $fields['wpcf7cfpdf_hidden_name'] = self::wpcf7pdf_name_pdf($current_form_id);
-        $fields['wpcf7cfpdf_hidden_reference'] = self::uniqidReal(8);
+        $fields['wpcf7cfpdf_hidden_reference'] = self::uniqidReal(16);
 
         $meta_values = get_post_meta( $current_form_id, '_wp_cf7pdf', true );
 
@@ -712,19 +1188,8 @@ class cf7_sendpdf {
                     $safeBaseDir && 
                     strpos($realOldDir, $safeBaseDir) === 0 ) {
                     
-                    // Fonction récursive pour supprimer un dossier et son contenu
-                    $deleteDirectory = function($dir) use (&$deleteDirectory) {
-                        if( !is_dir($dir) ) {
-                            return false;
-                        }
-                        $files = array_diff(scandir($dir), array('.', '..'));
-                        foreach( $files as $file ) {
-                            $filePath = $dir . '/' . $file;
-                            is_dir($filePath) ? $deleteDirectory($filePath) : unlink($filePath);
-                        }
-                        return rmdir($dir);
-                    };
-                    $deleteDirectory($oldDirectory);
+                    // Suppression récursive du dossier et de son contenu (WP_Filesystem)
+                    $filesystem->rmdir( $realOldDir, true );
                 }
 
             } else {
@@ -762,10 +1227,6 @@ class cf7_sendpdf {
     }
 
     static function wpcf7pdf_attachments( $tag = null ) {
-
-        if ( ! $tag ) {
-            $tag = $this->get( 'attachments' );
-        }
 
         $attachments = array();
 
@@ -845,14 +1306,14 @@ class cf7_sendpdf {
 
         $hidden_raw = function_exists( 'wpcf7_superglobal_post' )
             ? wpcf7_superglobal_post( '_wpcf7cf_hidden_groups' )
-            : wp_unslash( $_POST['_wpcf7cf_hidden_groups'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+            : ( isset( $_POST['_wpcf7cf_hidden_groups'] ) ? wp_unslash( $_POST['_wpcf7cf_hidden_groups'] ) : '[]' ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- CF7 submission; JSON decoded and validated below.
         $visible_raw = function_exists( 'wpcf7_superglobal_post' )
             ? wpcf7_superglobal_post( '_wpcf7cf_visible_groups' )
-            : wp_unslash( $_POST['_wpcf7cf_visible_groups'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+            : ( isset( $_POST['_wpcf7cf_visible_groups'] ) ? wp_unslash( $_POST['_wpcf7cf_visible_groups'] ) : '[]' ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- CF7 submission; JSON decoded and validated below.
         $repeaters_raw = isset( $_POST['_wpcf7cf_repeaters'] ) // phpcs:ignore WordPress.Security.NonceVerification.Missing
             ? ( function_exists( 'wpcf7_superglobal_post' )
                 ? wpcf7_superglobal_post( '_wpcf7cf_repeaters' )
-                : wp_unslash( $_POST['_wpcf7cf_repeaters'] ) ) // phpcs:ignore WordPress.Security.NonceVerification.Missing
+                : wp_unslash( $_POST['_wpcf7cf_repeaters'] ) ) // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- CF7 submission; JSON decoded and validated below.
             : '[]';
 
         $hidden_groups = json_decode( $hidden_raw, true );
@@ -907,7 +1368,7 @@ class cf7_sendpdf {
             }
             
             // Récupère la référence
-            $referencePDF = esc_html($post['wpcf7cfpdf_hidden_reference']);
+            $referencePDF = self::wpcf7pdf_sanitize_reference($post['wpcf7cfpdf_hidden_reference']);
             
             // Genere le nom du PDF
             $nameOfPdf = $this->wpcf7pdf_name_pdf(esc_html($post['_wpcf7']), esc_html($referencePDF));
@@ -923,7 +1384,7 @@ class cf7_sendpdf {
                 
                 // définit le contenu du PDf
                 $contentPdf = wp_kses(trim($meta_values['generate_pdf']), WPCF7PDF_prepare::wpcf7pdf_autorizeHtml());
-                $contentPdf = apply_filters( 'pl_filter_content', $contentPdf, $posted_data );
+                $contentPdf = self::wpcf7pdf_filter_content( $contentPdf, $posted_data );
                 
                 // Compatibilité avec CF7 Conditional Fields / Conditional Fields PRO
                 $contentPdf = $this->wpcf7pdf_cf7cf_parse_mail_body( $contentPdf );
@@ -939,7 +1400,7 @@ class cf7_sendpdf {
                     } else {
                         $saveCsv = '';
                     }
-                    $insertPost = $this->save($post['_wpcf7'], serialize($csvTab), $referencePDF, esc_url(str_replace($upload_dir['basedir'], $upload_dir['baseurl'], $createDirectory ).'/'.$nameOfPdf.'-'.$referencePDF.'.pdf'), $saveCsv);
+                    $insertPost = $this->save($post['_wpcf7'], $csvTab, $referencePDF, esc_url(str_replace($upload_dir['basedir'], $upload_dir['baseurl'], $createDirectory ).'/'.$nameOfPdf.'-'.$referencePDF.'.pdf'), $saveCsv);
                     $contentPdf = str_replace('[ID]', $insertPost, $contentPdf);
                 }  
                 
@@ -966,7 +1427,7 @@ class cf7_sendpdf {
 
                                 // définit le contenu du PDf
                                 $messageAddPdf = wp_kses(trim($meta_values['content_addpdf_'.$i]), WPCF7PDF_prepare::wpcf7pdf_autorizeHtml());   
-                                $messageAddPdf = apply_filters( 'pl_filter_content', $messageAddPdf, $posted_data );    
+                                $messageAddPdf = self::wpcf7pdf_filter_content( $messageAddPdf, $posted_data );
                                 
                                 // Compatibilité avec CF7 Conditional Fields / Conditional Fields PRO
                                 $messageAddPdf = $this->wpcf7pdf_cf7cf_parse_mail_body( $messageAddPdf );
@@ -1023,7 +1484,7 @@ class cf7_sendpdf {
             // On recupere les donnees et le nom du pdf personnalisé
             $meta_values = get_post_meta(esc_html($post['_wpcf7']), '_wp_cf7pdf', true);
             // Récupère la référence
-            $referencePDF = esc_html($post['wpcf7cfpdf_hidden_reference']);
+            $referencePDF = self::wpcf7pdf_sanitize_reference($post['wpcf7cfpdf_hidden_reference']);
             // Genere le nom du PDF
             $nameOfPdf = $this->wpcf7pdf_name_pdf(esc_html($post['_wpcf7']), esc_html($referencePDF));
             // PDF generé et envoyé
@@ -1274,6 +1735,11 @@ class cf7_sendpdf {
                     $messageText = str_replace('[pdf-password]', __('*** NO PASSWORD ***', 'send-pdf-for-contact-form-7'), $messageText);
                 }
                 $messageText = WPCF7PDF_prepare::tags_parser($post['_wpcf7'], $nameOfPdf, $referencePDF, $messageText, 1);
+
+                // Les valeurs des champs sont échappées pour le HTML ; si l'e-mail est en texte brut, on décode les entités (&amp; -> &)
+                if ( is_object( $mail ) && method_exists( $mail, 'get' ) && ! $mail->get( 'use_html' ) ) {
+                    $messageText = wp_specialchars_decode( $messageText, ENT_QUOTES );
+                }
                 
                 // Shortcodes?
                 if( isset($meta_values['shotcodes_tags']) && !empty($meta_values['shotcodes_tags'])) {
@@ -1314,7 +1780,7 @@ class cf7_sendpdf {
             // récupère le POST
             $post = $_POST; // phpcs:ignore WordPress.Security.NonceVerification.Missing
             // Récupère la référence
-            $referencePDF = esc_html($post['wpcf7cfpdf_hidden_reference']);
+            $referencePDF = self::wpcf7pdf_sanitize_reference($post['wpcf7cfpdf_hidden_reference']);
             // Genere le nom du PDF
             $nameOfPdf = $this->wpcf7pdf_name_pdf(esc_html($post['_wpcf7']), $referencePDF);
             // On récupère le dossier upload de l'extension (/sendpdfcf7_uploads/)
@@ -1474,8 +1940,11 @@ class cf7_sendpdf {
 
                 foreach( $pdfFormList as $pdfList) {
                     $list = array();
-                    $pdfData = unserialize($pdfList->wpcf7pdf_data);
-                    
+                    $pdfData = self::wpcf7pdf_decode_submission_data( $pdfList->wpcf7pdf_data );
+                    if ( false === $pdfData ) {
+                        continue;
+                    }
+
                     array_push($list, $createDirectory.'/'.$nameOfPdf.'-'.$pdfData[0].'.pdf');
                     foreach($pdfData as $data) {
                         $data = html_entity_decode($data);
@@ -1512,25 +1981,24 @@ class cf7_sendpdf {
 <!-- Send PDF for CF7 -->
 <script type='text/javascript'>
 
-        //generates random id for reference
-        function wpcf7_unique_id(type) {
-            type = type || 2;
-            function dateuid() {
-                return Date.now().toString(26)
-                        .toString(16)
-                        .substring(1);
+        //generates random id for reference (16 hex chars, not guessable)
+        function wpcf7_unique_id() {
+            var cryptoObj = window.crypto || window.msCrypto;
+            if ( cryptoObj && cryptoObj.getRandomValues ) {
+                var bytes = new Uint8Array(8);
+                cryptoObj.getRandomValues(bytes);
+                var hex = '';
+                for ( var i = 0; i < bytes.length; i++ ) {
+                    hex += ('0' + bytes[i].toString(16)).slice(-2);
+                }
+                return hex;
             }
-            function mathuid() {
-                return Math.floor((1 + Math.random()) * 0x10000)
-                    .toString(16)
-                    .substring(1);
+            // Fallback for very old browsers (not cryptographically secure)
+            var out = '';
+            while ( out.length < 16 ) {
+                out += Math.floor(Math.random() * 0x10000).toString(16);
             }
-            //return id if type = 2
-            if( type == 2 ) {
-                return dateuid() + mathuid();
-            } else {
-                return dateuid();
-            }
+            return out.substring(0, 16);
         }
 
         <?php
@@ -1661,10 +2129,17 @@ class cf7_sendpdf {
 
         } 
         if( (isset($meta_values['page_next']) && is_numeric($meta_values['page_next'])) && $meta_values['page_next']>=1 ) {
-            $nonce_url = wp_nonce_url( esc_url(htmlspecialchars_decode(get_permalink($meta_values['page_next']))), 'go_reference' );
+            $redirect_page_url = esc_url_raw( get_permalink( (int) $meta_values['page_next'] ) );
         ?>
-        // Si option réglée sur redirection vers page externe
-        location.replace("<?php echo esc_url($nonce_url); ?>&pdf-reference=" + reference);
+        // Si option réglée sur redirection vers page externe : lien signé (référence + jeton HMAC + expiration)
+        var wpcf7pdfLink = ( event.detail && event.detail.apiResponse && event.detail.apiResponse.wpcf7pdf ) ? event.detail.apiResponse.wpcf7pdf : null;
+        var wpcf7pdfUrl = new URL( <?php echo wp_json_encode( $redirect_page_url ); ?>, window.location.href );
+        wpcf7pdfUrl.searchParams.set( 'pdf-reference', wpcf7pdfLink ? wpcf7pdfLink.reference : reference );
+        if ( wpcf7pdfLink ) {
+            wpcf7pdfUrl.searchParams.set( 'pdf-token', wpcf7pdfLink.token );
+            wpcf7pdfUrl.searchParams.set( 'pdf-expires', wpcf7pdfLink.expires );
+        }
+        location.replace( wpcf7pdfUrl.toString() );
         /*location.replace("<?php //echo htmlspecialchars_decode( esc_url( get_permalink($meta_values['page_next']).'?pdf-reference=')); ?>" + reference);*/
         <?php }
     
